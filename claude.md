@@ -636,6 +636,18 @@ metadata object arrives, and every other group-state event (`group/update`, a co
 color-only `server/state`, stream start/stop) re-announces the metadata instance already
 held. Verified against 10.0.0's `HandleServerState` / `ApplyMetadata`.
 
+### 8. Callback Time Is Not Playback Position
+NAudio tops the WASAPI buffer up by what the padding counter says is free, and that counter
+moves in whole device periods as the engine event fires. A callback landing on the other side
+of that step makes the same top-up one period later or earlier; the audio still leaves the
+device on schedule, but "wall clock minus samples read" reads one period (10 ms) out, and the
+SDK hard-syncs it, then hard-syncs it back.
+
+`RenderPhaseCorrector` uses the `IAudioClock` position to tell which period a callback landed
+in and shifts the sync time by whole periods. Alternating one-period hard syncs mean it is not
+engaged: look for `[Timing] Render callback phase tracking engaged` in the log. It stays off
+when the device's position clock is too coarse to place a callback.
+
 ---
 
 ## Testing & Debugging
@@ -765,6 +777,7 @@ and say it in the release notes.
 | `src/Sendspin.Windows.Services/Audio/WasapiAudioPlayer.cs` | Windows audio output |
 | `src/Sendspin.Windows.Services/Audio/DeviceRateSampleProvider.cs` | Converts to the device's native mixer rate |
 | `src/Sendspin.Windows.Services/Audio/BufferedAudioSampleSource.cs` | Bridges SDK buffer to NAudio |
+| `src/Sendspin.Windows.Services/Audio/RenderPhaseCorrector.cs` | Keeps the sync time independent of which device period a callback lands in |
 | `src/Sendspin.Windows.Services/Audio/Capture/WindowsAudioCaptureDevice.cs` | Source-role capture device: silence until Send, then the selected input |
 | `src/Sendspin.Windows.Services/Audio/Capture/SourceSendController.cs` | Send state, line-sense reporting, availability reasons |
 

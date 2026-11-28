@@ -53,6 +53,15 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     private QueuedLatencyProbe? _queuedLatencyProbe;
     private int _currentLatencyFailureLogged;
 
+    // What GetSyncTimeMicroseconds needs for RenderPhaseCorrector: built once per output after
+    // Init(), used by that output's render thread. Null when there is no initialized output or its
+    // position clock could not be reached.
+    private RenderFrameCounter? _renderCounter;
+    private RenderPhaseProbe? _renderPhaseProbe;
+    private bool _renderPhaseEngagedLogged;
+    private long _lastRenderPhaseLogTicks;
+    private long _lastLoggedRenderPhaseShifts;
+
     // Optional WASAPI device clock as the sync-timing source (issue #33). OFF by default: the device
     // clock reads the DAC-rendered position, which permanently lags the samples read from our buffer
     // by the ~100ms WASAPI prefill, producing a constant -100ms sync error that pushes the player off
@@ -477,7 +486,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         _sampleProvider.Volume = _volume;
         _sampleProvider.IsMuted = _isMuted;
 
-        _wasapiOut.Init(BuildOutputChain(_sampleProvider));
+        _wasapiOut.Init(CountRenderRequests(BuildOutputChain(_sampleProvider)));
 
         // Now that Init() has initialized the underlying AudioClient, read the real device latency.
         // Querying earlier throws AUDCLNT_E_NOT_INITIALIZED and falls back to an estimate.
@@ -519,6 +528,16 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         }
 
         return new DeviceRateSampleProvider(correctedProvider, _deviceNativeSampleRate, _logger);
+    }
+
+    /// <summary>
+    /// Wraps <paramref name="chain"/> in the <see cref="RenderFrameCounter"/> the sync time source
+    /// reads.
+    /// </summary>
+    private RenderFrameCounter CountRenderRequests(ISampleProvider chain)
+    {
+        _renderCounter = new RenderFrameCounter(chain);
+        return _renderCounter;
     }
 
     /// <summary>
@@ -665,6 +684,8 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     }
 
                     Volatile.Write(ref _queuedLatencyProbe, null);
+                    Volatile.Write(ref _renderPhaseProbe, null);
+                    _renderCounter = null;
 
                     // The cached IAudioClock belongs to the disposed device; drop it and re-anchor so
                     // the new device's clock baseline is picked up cleanly (handled again on Playing,
@@ -724,7 +745,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
                     // device's native rate (the old device-rate provider converted to the old rate).
                     if (currentSampleProvider != null)
                     {
-                        _wasapiOut.Init(BuildOutputChain(currentSampleProvider));
+                        _wasapiOut.Init(CountRenderRequests(BuildOutputChain(currentSampleProvider)));
                         _logger.LogDebug(
                             "Sample source re-attached to new device ({DeviceRate}Hz)",
                             _deviceNativeSampleRate);
@@ -798,6 +819,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
             }
 
             Volatile.Write(ref _queuedLatencyProbe, null);
+            Volatile.Write(ref _renderPhaseProbe, null);
 
             DisposeCorrectionSource();
             _sampleProvider = null;
@@ -998,8 +1020,11 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
         if (audioClient == null)
         {
             Volatile.Write(ref _queuedLatencyProbe, null);
+            Volatile.Write(ref _renderPhaseProbe, null);
             return ResolveOutputLatency(0, 0, 0, _logger);
         }
+
+        Volatile.Write(ref _renderPhaseProbe, CreateRenderPhaseProbe(audioClient));
 
         // Each probe is guarded separately: a driver that rejects StreamLatency must still be able
         // to supply a buffer size, which is the entire point of having a second measured tier.
@@ -1032,6 +1057,51 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     /// a latency.
     /// </summary>
     private sealed record QueuedLatencyProbe(AudioClient Client, int SampleRate, long FixedLatencyMicroseconds);
+
+    /// <summary>
+    /// The initialized output's position clock, its request counter, and the corrector fed by them.
+    /// </summary>
+    private sealed record RenderPhaseProbe(
+        AudioClockClient Clock,
+        ulong Frequency,
+        RenderFrameCounter Counter,
+        RenderPhaseCorrector Corrector);
+
+    /// <summary>
+    /// Builds the render-phase probe for a newly initialized audio client, or returns
+    /// <see langword="null"/> — leaving the sync time on the plain wall clock — if the device
+    /// will not supply what it needs.
+    /// </summary>
+    private RenderPhaseProbe? CreateRenderPhaseProbe(AudioClient audioClient)
+    {
+        var counter = _renderCounter;
+        if (counter == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var clock = audioClient.AudioClockClient;
+            var frequency = clock.Frequency;
+
+            // A shared-mode stream is serviced at the engine's default period (100 ns units).
+            var periodMicros = audioClient.DefaultDevicePeriod / 10;
+            if (frequency == 0 || periodMicros <= 0)
+            {
+                return null;
+            }
+
+            _renderPhaseEngagedLogged = false;
+            _lastLoggedRenderPhaseShifts = 0;
+            return new RenderPhaseProbe(clock, frequency, counter, new RenderPhaseCorrector(periodMicros));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "[Timing] Device position clock unavailable; sync timing stays on the wall clock alone");
+            return null;
+        }
+    }
 
     /// <summary>
     /// Reaches NAudio's private audio client by reflection.
@@ -1195,6 +1265,8 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
     /// wall-clock timeline via <see cref="DeviceClockAnchor"/> - timing sync against the DAC's own
     /// crystal instead of the system clock (issue #33). Falls back to the wall clock when the device
     /// clock is unavailable, when it misbehaves, or when <see cref="_useDeviceClock"/> is false.
+    /// On the wall clock (the default) the time is shifted by whole device periods, per
+    /// <see cref="RenderPhaseCorrector"/>.
     /// </summary>
     private long GetSyncTimeMicroseconds()
     {
@@ -1202,7 +1274,7 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
         if (!_useDeviceClock)
         {
-            return wallMicros;
+            return wallMicros + RenderPhaseCorrectionMicroseconds();
         }
 
         // One hardware read per call, reused for both the returned sync time and the diagnostics log.
@@ -1220,6 +1292,87 @@ public sealed class WasapiAudioPlayer : IAudioPlayer
 
         LogAudioClockDiagnosticsIfDue(deviceMicros, wallMicros);
         return syncMicros;
+    }
+
+    /// <summary>
+    /// The <see cref="RenderPhaseCorrector"/> adjustment for the callback in progress: a whole
+    /// number of device periods, zero while callbacks stay in the period the stream settled in.
+    /// </summary>
+    /// <remarks>
+    /// Runs on the render thread, inside a device request: one <c>IAudioClock::GetPosition</c> call
+    /// and arithmetic.
+    /// </remarks>
+    private long RenderPhaseCorrectionMicroseconds()
+    {
+        var probe = Volatile.Read(ref _renderPhaseProbe);
+        if (probe == null)
+        {
+            return 0;
+        }
+
+        long? queuedMicros = null;
+        try
+        {
+            if (probe.Clock.GetPosition(out var position, out var positionQpc100Ns))
+            {
+                var nowQpc100Ns = (long)(System.Diagnostics.Stopwatch.GetTimestamp()
+                    * (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
+
+                queuedMicros = RenderPhaseCorrector.QueuedThroughReadMicroseconds(
+                    probe.Counter.FramesThroughCurrentRead,
+                    probe.Counter.WaveFormat.SampleRate,
+                    position,
+                    probe.Frequency,
+                    positionQpc100Ns,
+                    nowQpc100Ns);
+            }
+        }
+        catch (Exception ex)
+        {
+            // The device is going away, or its clock stopped answering: stop asking. This output
+            // falls back to the plain wall clock and the next one gets a fresh probe.
+            Volatile.Write(ref _renderPhaseProbe, null);
+            _logger.LogDebug(ex, "[Timing] Device position clock read failed; sync timing reverts to the wall clock alone");
+            return 0;
+        }
+
+        var correction = probe.Corrector.Correct(queuedMicros);
+
+        if (probe.Corrector.JustEngaged && !_renderPhaseEngagedLogged)
+        {
+            _renderPhaseEngagedLogged = true;
+            _logger.LogInformation("[Timing] Render callback phase tracking engaged against the device position clock");
+        }
+
+        LogRenderPhaseShiftsIfDue(probe.Corrector);
+        return correction;
+    }
+
+    /// <summary>
+    /// Logs, at most every few seconds and only when it has happened, that render callbacks moved
+    /// from one device period to another.
+    /// </summary>
+    private void LogRenderPhaseShiftsIfDue(RenderPhaseCorrector corrector)
+    {
+        var shifts = corrector.ShiftCount;
+        if (shifts == _lastLoggedRenderPhaseShifts)
+        {
+            return;
+        }
+
+        var nowTicks = DateTime.UtcNow.Ticks;
+        if (nowTicks - _lastRenderPhaseLogTicks < ClockProbeLogIntervalTicks)
+        {
+            return;
+        }
+
+        _logger.LogDebug(
+            "[Timing] Render callbacks changed device period {Count} time(s) since the last report ({Total} this stream); sync time corrected, audio unaffected",
+            shifts - _lastLoggedRenderPhaseShifts,
+            shifts);
+
+        _lastRenderPhaseLogTicks = nowTicks;
+        _lastLoggedRenderPhaseShifts = shifts;
     }
 
     /// <summary>
